@@ -2,7 +2,7 @@
 
 import { useMemo, useRef } from 'react';
 import { CheckCircle2, XCircle } from 'lucide-react';
-import { Parser } from 'expr-eval';
+import { Parser } from 'expr-eval-fork';
 import type { FormulaDefinition } from '@qod/shared';
 import { cn } from '@/lib/utils/cn';
 

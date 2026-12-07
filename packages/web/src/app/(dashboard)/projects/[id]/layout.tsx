@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { useParams, usePathname } from 'next/navigation';
 import {
   LayoutDashboard,
   Layers,
@@ -32,14 +32,16 @@ const tabs: Tab[] = [
 
 export default function ProjectLayout({
   children,
-  params,
 }: {
   children: React.ReactNode;
-  params: { id: string };
 }) {
   const pathname = usePathname() ?? '';
-  const { data: project } = useProject(params.id);
-  const basePath = `/projects/${params.id}`;
+  // Read from the router, not from the `params` prop: Next.js 15 passes
+  // that prop as a Promise, which a client component on React 18 cannot
+  // unwrap.
+  const id = useParams<{ id: string }>()?.id ?? '';
+  const { data: project } = useProject(id);
+  const basePath = `/projects/${id}`;
 
   return (
     <div className="space-y-0">
