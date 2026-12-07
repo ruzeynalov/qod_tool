@@ -3,7 +3,7 @@
 // a backend connection.  Every helper is synchronous and caches its
 // generated data per project so repeated calls are cheap.
 
-import { Parser } from 'expr-eval';
+import { Parser } from 'expr-eval-fork';
 import {
   generateDemoData,
   DEFAULT_DEMO_CONFIG,

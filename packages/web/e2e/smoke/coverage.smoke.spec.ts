@@ -93,7 +93,9 @@ test.describe('Coverage smoke', () => {
     const firstRowText = await table.locator('tbody tr').first().textContent();
 
     // Click next page
-    const nextBtn = page.getByRole('button', { name: /next/i })
+    // Exact name: under `next dev` the page also has an "Open Next.js Dev
+    // Tools" button, which a loose /next/i match picks up as well.
+    const nextBtn = page.getByRole('button', { name: 'Next', exact: true })
       .or(page.locator('button:has(svg.lucide-chevron-right)').last());
     if (await nextBtn.isEnabled()) {
       await nextBtn.click();

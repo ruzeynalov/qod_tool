@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { KPIMetric, Prisma } from '@prisma/client';
-import { Parser } from 'expr-eval';
+import { Parser } from 'expr-eval-fork';
 import {
   type FormulaParameters,
   type FormulaVariableSpec,
