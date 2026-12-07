@@ -50,6 +50,17 @@ Uses the same authentication as Jira Defects (Atlassian API token). Additional f
 | Branch | Branch to track | `main` |
 | Max Runs | Number of recent runs to fetch | `20` |
 
+### Test results in artifacts
+
+For each run the connector downloads the matching artifacts and reads per-test results from the first format it finds:
+
+1. Raw Allure results (`*-result.json`)
+2. A generated Allure report (`data/test-cases/*.json`)
+3. A Playwright JSON report (for example `results.json` from `reporter: [['json', { outputFile: 'playwright-report/results.json' }]]`). Retries are kept, so a test that fails and then passes is shown as flaky.
+4. JUnit XML (`*.xml`)
+
+If none is found, the run is still listed with job-level counts only.
+
 ## TestRail
 
 ### How to get an API key

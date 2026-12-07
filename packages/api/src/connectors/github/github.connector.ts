@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { createHash } from 'crypto';
 import { pipeline } from 'stream/promises';
 import { Readable } from 'stream';
 import { Logger } from '@nestjs/common';
@@ -965,7 +966,9 @@ export class GitHubConnector implements IQODConnector {
    * Parse a downloaded artifact zip into per-test results. Tries (in order):
    *   1. Raw Allure JSON (`*-result.json`) — preserves retry info.
    *   2. Built Allure 2 HTML report (`data/test-cases/*.json`).
-   *   3. JUnit / XUnit-style XML (`*.xml`) — many workflows publish this
+   *   3. Playwright JSON reporter output (e.g. `results.json`) — keeps every
+   *      retry attempt, so within-run flakiness is still detected.
+   *   4. JUnit / XUnit-style XML (`*.xml`) — many workflows publish this
    *      alongside or instead of Allure. Real-world QOD users have run into
    *      uniform 0/0/0 results because their artifact contains JUnit XML
    *      while QOD only knew how to parse Allure JSON.
@@ -1001,7 +1004,13 @@ export class GitHubConnector implements IQODConnector {
     const builtAllure = this.extractBuiltAllureReport(zip);
     if (builtAllure.length > 0) return builtAllure;
 
-    // Tier 3: JUnit/XUnit XML. Common in workflows that haven't migrated to
+    // Tier 3: Playwright JSON reporter output. Tried before JUnit XML because
+    // it keeps each retry attempt, while Playwright's JUnit reporter collapses
+    // retries into one testcase.
+    const playwright = this.extractPlaywrightJsonReport(zip);
+    if (playwright.length > 0) return playwright;
+
+    // Tier 4: JUnit/XUnit XML. Common in workflows that haven't migrated to
     // Allure JSON yet, or that publish JUnit XML in addition to Allure
     // (e.g. via Maven Surefire / pytest --junit-xml / gradle test).
     const junit = this.extractJUnitXml(zip);
@@ -1019,7 +1028,7 @@ export class GitHubConnector implements IQODConnector {
     this.logger.warn(
       `  Artifact has 0 parseable test results. ` +
       `Tried Allure raw (${allureRawCandidates} *-result.json candidates), ` +
-      `Allure built-report (data/test-cases/*.json), and JUnit XML. ` +
+      `Allure built-report (data/test-cases/*.json), Playwright JSON report, and JUnit XML. ` +
       `Sample of zip entries: [${sample.join(', ')}]` +
       (entries.length > sample.length ? ` (… +${entries.length - sample.length} more)` : ''),
     );
@@ -1028,7 +1037,141 @@ export class GitHubConnector implements IQODConnector {
   }
 
   /**
-   * Tier-3 fallback: parse JUnit/XUnit-style XML test result files.
+   * Parse Playwright JSON reporter output (`reporter: [['json', ...]]`).
+   * Any `*.json` entry whose top level has a `suites` array plus `config` or
+   * `stats` is treated as a Playwright report. Each retry attempt becomes its
+   * own result with a shared `historyId`, so mapAllureToTestRun groups them
+   * exactly like Allure retries (pass after fail → FLAKY).
+   */
+  private extractPlaywrightJsonReport(zip: ZipArchive): AllureResult[] {
+    const results: AllureResult[] = [];
+    for (const entry of zip.getEntries()) {
+      const entryName = entry.entryName;
+      if (entry.isDirectory || !entryName.toLowerCase().endsWith('.json')) continue;
+      // Allure files are handled by the earlier tiers.
+      if (entryName.endsWith('-result.json') || entryName.endsWith('-container.json')) continue;
+      try {
+        const content = entry.getData().toString('utf8');
+        // Cheap pre-check before paying for JSON.parse on unrelated files.
+        if (!content.includes('"suites"') || !content.includes('"specs"')) continue;
+        const report = JSON.parse(content) as PlaywrightJsonReport;
+        if (!report || typeof report !== 'object' || !Array.isArray(report.suites)) continue;
+        if (!report.config && !report.stats) continue;
+        for (const suite of report.suites) {
+          this.collectPlaywrightSuite(suite, [], results);
+        }
+      } catch (error) {
+        this.logger.debug(
+          `Skipping malformed Playwright JSON ${entryName}: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    return results;
+  }
+
+  /** Walk a Playwright suite tree, collecting one result per test attempt. */
+  private collectPlaywrightSuite(
+    suite: PlaywrightJsonSuite,
+    parentPath: string[],
+    out: AllureResult[],
+  ): void {
+    // File-level suites repeat the file path as their title — that is not
+    // part of the describe() path.
+    const ownPath = suite.title && suite.title !== suite.file
+      ? [...parentPath, suite.title]
+      : parentPath;
+
+    for (const spec of suite.specs ?? []) {
+      const file = spec.file ?? suite.file ?? '';
+      const tests = spec.tests ?? [];
+      for (const test of tests) {
+        out.push(...this.parsePlaywrightTest(spec, test, file, ownPath, tests.length > 1));
+      }
+    }
+    for (const child of suite.suites ?? []) {
+      this.collectPlaywrightSuite(child, ownPath, out);
+    }
+  }
+
+  private parsePlaywrightTest(
+    spec: PlaywrightJsonSpec,
+    test: PlaywrightJsonTest,
+    file: string,
+    describePath: string[],
+    multiProject: boolean,
+  ): AllureResult[] {
+    const project = test.projectName || test.projectId || '';
+    const specTitle = spec.title ?? '';
+    const normalizedFile = file.replace(/\\/g, '/');
+    // Suite = spec file without the leading `../` and the `.spec.ts` suffix,
+    // e.g. `clients/create-client`.
+    const suiteName = normalizedFile
+      .replace(/^(\.\.\/)+/, '')
+      .replace(/\.(spec|test)\.[cm]?[jt]sx?$/, '') || undefined;
+    const title =
+      [...describePath, specTitle].filter(Boolean).join(' › ') +
+      (multiProject && project ? ` [${project}]` : '');
+
+    // Stable identity across runs and retries: project + file + title path.
+    // (Playwright's own spec id is not used because it is not documented as
+    // stable across versions.)
+    const identity = [project, normalizedFile, ...describePath, specTitle].join('\u001f');
+    const historyId = `pw-${createHash('sha1').update(identity).digest('hex').slice(0, 20)}`;
+
+    const labels: Array<{ name: string; value: string }> = [];
+    if (suiteName) labels.push({ name: 'suite', value: suiteName });
+    for (const tag of spec.tags ?? []) {
+      if (typeof tag === 'string' && tag) labels.push({ name: 'tag', value: tag.replace(/^@/, '') });
+    }
+
+    const expectedStatus = test.expectedStatus ?? 'passed';
+    const attempts = test.results ?? [];
+    // Tests that never started (skipped at collection, or cut off by
+    // maxFailures / interruption) have no attempts — report them as skipped.
+    const rawAttempts: PlaywrightJsonResult[] = attempts.length > 0 ? attempts : [{ status: 'skipped' }];
+
+    return rawAttempts.map((attempt, index) => {
+      let status: string;
+      if (attempt.status === 'skipped') status = 'skipped';
+      else if (attempt.status === 'interrupted') status = 'broken';
+      // Matches the expectation — includes tests marked test.fail() that failed.
+      else if (attempt.status === expectedStatus) status = 'passed';
+      else status = 'failed';
+
+      const error = attempt.error ?? attempt.errors?.[0];
+      const message = this.stripAnsi(error?.message);
+      const trace = this.stripAnsi(error?.stack);
+      const startMs = attempt.startTime ? Date.parse(attempt.startTime) : NaN;
+      const hasStart = Number.isFinite(startMs);
+      const duration = typeof attempt.duration === 'number' ? Math.max(Math.round(attempt.duration), 0) : undefined;
+
+      const parsed = this.parseAllureResult({
+        historyId,
+        name: title,
+        fullName: normalizedFile ? `${normalizedFile} › ${title}` : title,
+        status,
+        statusDetails: status !== 'passed' && (message || trace) ? { message, trace } : undefined,
+        labels,
+        start: hasStart ? startMs : undefined,
+        stop: hasStart && duration !== undefined ? startMs + duration : undefined,
+      });
+      if (parsed.durationMs === undefined) parsed.durationMs = duration;
+      // Without a start time, fall back to the retry index for ordering.
+      if (parsed.startedAt === undefined) parsed.startedAt = attempt.retry ?? index;
+      return parsed;
+    });
+  }
+
+  /** Playwright error text carries terminal colour codes — drop them. */
+  private stripAnsi(text: string | undefined): string | undefined {
+    if (!text) return undefined;
+    // eslint-disable-next-line no-control-regex
+    return text.replace(/\u001b\[[0-9;]*m/g, '');
+  }
+
+  /**
+   * Tier-4 fallback: parse JUnit/XUnit-style XML test result files.
    * Looks at any `*.xml` entry and tries to extract `<testcase>` elements
    * from `<testsuite>` / `<testsuites>` wrappers. Per-test status is derived
    * from `<failure>` / `<error>` / `<skipped>` children.
@@ -1775,6 +1918,48 @@ interface AllureResultJson {
   parameters?: Array<{ name?: string; value?: string }>;
   start?: number;
   stop?: number;
+}
+
+// ──────────────── Playwright JSON reporter types (internal) ────────────────
+
+interface PlaywrightJsonReport {
+  config?: unknown;
+  stats?: unknown;
+  suites?: PlaywrightJsonSuite[];
+}
+
+interface PlaywrightJsonSuite {
+  title?: string;
+  file?: string;
+  specs?: PlaywrightJsonSpec[];
+  suites?: PlaywrightJsonSuite[];
+}
+
+interface PlaywrightJsonSpec {
+  title?: string;
+  file?: string;
+  tags?: string[];
+  tests?: PlaywrightJsonTest[];
+}
+
+interface PlaywrightJsonTest {
+  projectName?: string;
+  projectId?: string;
+  /** What the test was expected to do: 'passed' | 'failed' | 'skipped'. */
+  expectedStatus?: string;
+  /** Overall outcome: 'expected' | 'unexpected' | 'flaky' | 'skipped'. */
+  status?: string;
+  results?: PlaywrightJsonResult[];
+}
+
+interface PlaywrightJsonResult {
+  /** 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted'. */
+  status?: string;
+  duration?: number;
+  retry?: number;
+  startTime?: string;
+  error?: { message?: string; stack?: string };
+  errors?: Array<{ message?: string; stack?: string }>;
 }
 
 interface AllureResult {

@@ -977,6 +977,200 @@ describe('GitHubConnector', () => {
       expect(out[0].countSource).toBe('TEST_RESULTS');
     });
 
+    describe('Playwright JSON report', () => {
+      const pwAttempt = (status: string, retry: number, extra: Record<string, unknown> = {}) => ({
+        status,
+        retry,
+        duration: 1200,
+        startTime: `2025-01-15T10:0${retry}:00.000Z`,
+        errors: [],
+        ...extra,
+      });
+      const pwSpec = (title: string, tests: unknown[], extra: Record<string, unknown> = {}) => ({
+        title,
+        ok: true,
+        tags: [],
+        tests,
+        file: 'clients/create-client.spec.ts',
+        ...extra,
+      });
+      const pwTest = (results: unknown[], extra: Record<string, unknown> = {}) => ({
+        projectName: 'chromium',
+        expectedStatus: 'passed',
+        status: 'expected',
+        results,
+        ...extra,
+      });
+
+      async function fetchWithPlaywrightReport(runId: number, report: unknown, extraFiles: Record<string, string> = {}) {
+        const run = mockWorkflowRun({ id: runId, run_number: runId, status: 'completed', conclusion: 'success', head_branch: 'develop' });
+        nock(GITHUB_API)
+          .get('/repos/my-org/my-repo/actions/workflows/e2e.yml/runs')
+          .query(true)
+          .reply(200, { workflow_runs: [run] });
+        nock(GITHUB_API)
+          .get(`/repos/my-org/my-repo/actions/runs/${runId}/jobs`)
+          .query(true)
+          .reply(200, { jobs: [{ id: 1, name: 'Playwright E2E', conclusion: 'success', started_at: '2025-01-15T10:00:00Z', completed_at: '2025-01-15T10:05:00Z' }] });
+        nock(GITHUB_API)
+          .get(`/repos/my-org/my-repo/actions/runs/${runId}/artifacts`)
+          .query(true)
+          .reply(200, { artifacts: [{ id: runId, name: 'playwright-report', size_in_bytes: 500, expired: false }] });
+
+        const zip = new AdmZip();
+        zip.addFile('index.html', Buffer.from('<html></html>'));
+        zip.addFile('results.json', Buffer.from(JSON.stringify(report)));
+        for (const [name, content] of Object.entries(extraFiles)) zip.addFile(name, Buffer.from(content));
+        nock(GITHUB_API)
+          .get(`/repos/my-org/my-repo/actions/artifacts/${runId}/zip`)
+          .reply(200, zip.toBuffer(), { 'Content-Type': 'application/zip' });
+
+        return connector.fetchTestRuns!(makeAllureConfig());
+      }
+
+      it('parses per-test results from a Playwright JSON report', async () => {
+        // openMF/web-app publishes `playwright-report` with only the HTML
+        // report and `results.json` (Playwright JSON reporter) — no Allure,
+        // no JUnit XML — so every run used to show "1 job (no test data)".
+        const report = {
+          config: { version: '1.65.0' },
+          stats: { expected: 2, unexpected: 1, skipped: 1, flaky: 0 },
+          suites: [
+            {
+              title: 'clients/create-client.spec.ts',
+              file: 'clients/create-client.spec.ts',
+              specs: [pwSpec('opens the form', [pwTest([pwAttempt('passed', 0)])])],
+              suites: [
+                {
+                  title: 'Create client',
+                  file: 'clients/create-client.spec.ts',
+                  specs: [
+                    pwSpec('saves a valid client', [pwTest([pwAttempt('passed', 0)])]),
+                    pwSpec('rejects an empty name', [
+                      pwTest(
+                        [pwAttempt('failed', 0, { error: { message: '\u001b[31mexpected visible\u001b[39m', stack: 'Error: expected visible\n    at spec.ts:10' } })],
+                        { status: 'unexpected' },
+                      ),
+                    ]),
+                    pwSpec('uploads a photo', [pwTest([pwAttempt('skipped', 0)], { expectedStatus: 'skipped', status: 'skipped' })]),
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+
+        const out = await fetchWithPlaywrightReport(1101, report);
+        expect(out).toHaveLength(1);
+        expect(out[0].countSource).toBe('TEST_RESULTS');
+        expect(out[0].results).toHaveLength(4);
+
+        const byTitle = (title: string) => out[0].results.find((r) => r.testTitle === title);
+        expect(byTitle('opens the form')?.status).toBe('PASSED');
+        // describe() titles are joined into the test title; the file-level
+        // suite title is not repeated.
+        expect(byTitle('Create client › saves a valid client')?.status).toBe('PASSED');
+        const failed = byTitle('Create client › rejects an empty name');
+        expect(failed?.status).toBe('FAILED');
+        // ANSI colour codes are stripped from the error text.
+        expect(failed?.errorMessage).toBe('expected visible');
+        expect(failed?.stackTrace).toContain('at spec.ts:10');
+        expect(byTitle('Create client › uploads a photo')?.status).toBe('SKIPPED');
+
+        // Suite = spec file without the `.spec.ts` suffix.
+        expect(byTitle('opens the form')?.testSuiteName).toBe('clients/create-client');
+        expect(byTitle('opens the form')?.durationMs).toBe(1200);
+        // Every test gets its own stable id.
+        const ids = new Set(out[0].results.map((r) => r.testExternalId));
+        expect(ids.size).toBe(4);
+        for (const id of ids) expect(id).toMatch(/^gh-history-pw-[0-9a-f]{20}$/);
+      });
+
+      it('marks a test that passed on retry as FLAKY and keeps ids stable across runs', async () => {
+        const makeReport = (attempts: unknown[]) => ({
+          config: {},
+          suites: [
+            {
+              title: 'login.spec.ts',
+              file: 'login.spec.ts',
+              specs: [pwSpec('logs in', [pwTest(attempts, { status: attempts.length > 1 ? 'flaky' : 'expected' })], { file: 'login.spec.ts' })],
+            },
+          ],
+        });
+
+        const flaky = await fetchWithPlaywrightReport(
+          1102,
+          makeReport([pwAttempt('timedOut', 0, { error: { message: 'Test timeout of 30000ms exceeded.' } }), pwAttempt('passed', 1)]),
+        );
+        expect(flaky[0].results).toHaveLength(1);
+        expect(flaky[0].results[0].status).toBe('FLAKY');
+        expect(flaky[0].results[0].retryIndex).toBe(1);
+        expect(flaky[0].results[0].errorMessage).toBe('Test timeout of 30000ms exceeded.');
+
+        const clean = await fetchWithPlaywrightReport(1103, makeReport([pwAttempt('passed', 0)]));
+        expect(clean[0].results[0].status).toBe('PASSED');
+        // Same project + file + title → same test case in both runs.
+        expect(clean[0].results[0].testExternalId).toBe(flaky[0].results[0].testExternalId);
+      });
+
+      it('handles expected failures, per-project variants, never-started tests and tags', async () => {
+        const report = {
+          stats: {},
+          suites: [
+            {
+              title: 'loans.spec.ts',
+              file: 'loans.spec.ts',
+              specs: [
+                // test.fail(): failing is the expected outcome → passed.
+                pwSpec('known bug still fails', [pwTest([pwAttempt('failed', 0)], { expectedStatus: 'failed' })], { file: 'loans.spec.ts' }),
+                // Expected to fail but passed → reported as failed.
+                pwSpec('known bug got fixed', [pwTest([pwAttempt('passed', 0)], { expectedStatus: 'failed', status: 'unexpected' })], { file: 'loans.spec.ts' }),
+                // Same spec in two browsers → two distinct tests.
+                pwSpec(
+                  'disburses a loan',
+                  [
+                    pwTest([pwAttempt('passed', 0)], { projectName: 'chromium' }),
+                    pwTest([pwAttempt('failed', 0)], { projectName: 'firefox', status: 'unexpected' }),
+                  ],
+                  { file: 'loans.spec.ts' },
+                ),
+                // Cut off by maxFailures — no attempts recorded.
+                pwSpec('never started', [pwTest([], { status: 'skipped' })], { file: 'loans.spec.ts' }),
+                pwSpec('interrupted mid-run', [pwTest([pwAttempt('interrupted', 0)], { status: 'unexpected' })], { file: 'loans.spec.ts' }),
+                pwSpec('tagged with a TestRail id', [pwTest([pwAttempt('passed', 0)])], { file: 'loans.spec.ts', tags: ['@C4570', 'smoke'] }),
+              ],
+            },
+          ],
+        };
+
+        const out = await fetchWithPlaywrightReport(1104, report);
+        const byTitle = (title: string) => out[0].results.find((r) => r.testTitle === title);
+        expect(out[0].results).toHaveLength(7);
+        expect(byTitle('known bug still fails')?.status).toBe('PASSED');
+        expect(byTitle('known bug got fixed')?.status).toBe('FAILED');
+        expect(byTitle('disburses a loan [chromium]')?.status).toBe('PASSED');
+        expect(byTitle('disburses a loan [firefox]')?.status).toBe('FAILED');
+        expect(byTitle('disburses a loan [chromium]')?.testExternalId)
+          .not.toBe(byTitle('disburses a loan [firefox]')?.testExternalId);
+        expect(byTitle('never started')?.status).toBe('SKIPPED');
+        expect(byTitle('interrupted mid-run')?.status).toBe('ERROR');
+        // `@C4570` tag links the result to the TestRail case.
+        expect(byTitle('tagged with a TestRail id')?.testExternalId).toBe('4570');
+      });
+
+      it('ignores JSON files that are not Playwright reports', async () => {
+        // No per-test data → falls back to job-level counts as before.
+        const out = await fetchWithPlaywrightReport(
+          1105,
+          { suites: 'not-an-array', specs: [] },
+          { 'package.json': JSON.stringify({ name: 'x', suites: [], specs: [] }), 'broken.json': '{"suites": [ "specs"' },
+        );
+        expect(out).toHaveLength(1);
+        expect(out[0].results).toHaveLength(0);
+        expect(out[0].countSource).toBe('CI_JOBS');
+      });
+    });
+
     it('preserves parametrized variants as distinct results when they share a TmsLink', async () => {
       // User-reported regression on PR #16: a workflow with 100 test methods
       // each tagged @TmsLink("Cxxx") and run with 20 data-driven variants
