@@ -165,7 +165,11 @@ export class GitHubConnector implements IQODConnector {
 
   async fetchTestRuns(config: ConnectorConfig, _since?: Date): Promise<NormalizedTestRun[]> {
     const creds = this.extractCredentials(config);
-    const branch = creds.branch || 'main';
+    // `*` means runs from any branch. Needed for workflows that only run on
+    // pull requests: their runs carry the pull request's branch name, so no
+    // single branch filter finds them.
+    const anyBranch = creds.branch?.trim() === GitHubConnector.ANY_BRANCH;
+    const branch = anyBranch ? GitHubConnector.ANY_BRANCH : creds.branch || 'main';
     const maxRuns = creds.maxRuns || 10;
 
     // Reset diagnostics for this sync.
@@ -201,8 +205,8 @@ export class GitHubConnector implements IQODConnector {
     // in the maxRuns page and we'd silently skip completed runs that fell off
     // the first page. (Don't use `since` — maxRuns controls the fetch window.)
     const runs = creds.workflowFile
-      ? await this.fetchBranchWorkflowRuns(creds, branch, maxRuns)
-      : await this.fetchRecentWorkflowRuns(creds, maxRuns, undefined, branch, 'completed');
+      ? await this.fetchBranchWorkflowRuns(creds, anyBranch ? undefined : branch, maxRuns)
+      : await this.fetchRecentWorkflowRuns(creds, maxRuns, undefined, anyBranch ? undefined : branch, 'completed');
     const testRuns: NormalizedTestRun[] = [];
 
     for (let i = 0; i < runs.length; i++) {
@@ -713,10 +717,13 @@ export class GitHubConnector implements IQODConnector {
     return data.workflow_runs.slice(0, maxRuns);
   }
 
-  /** Fetch the N most recent completed workflow runs for a specific branch. */
+  /**
+   * Fetch the N most recent completed runs of the configured workflow for a
+   * specific branch, or for every branch when `branch` is undefined.
+   */
   private async fetchBranchWorkflowRuns(
     creds: GitHubCredentials,
-    branch: string,
+    branch: string | undefined,
     maxRuns: number,
     since?: Date,
   ): Promise<GitHubWorkflowRun[]> {
@@ -724,16 +731,18 @@ export class GitHubConnector implements IQODConnector {
 
     const basePath = `/repos/${creds.owner}/${creds.repo}/actions/workflows/${creds.workflowFile}/runs`;
     const query: Record<string, string> = {
-      branch,
       status: 'completed',
       per_page: String(Math.min(maxRuns, 100)),
       page: '1',
     };
+    if (branch) {
+      query.branch = branch;
+    }
     if (since) {
       query.created = `>=${since.toISOString()}`;
     }
 
-    this.logger.log(`Fetching branch workflow runs: ${basePath} branch=${branch} query=${JSON.stringify(query)}`);
+    this.logger.log(`Fetching branch workflow runs: ${basePath} branch=${branch ?? '<any>'} query=${JSON.stringify(query)}`);
     const response = await this.requestWithRetry(basePath, creds.token, query, 'branch-workflow-runs');
     this.checkRateLimit(response);
 
@@ -864,6 +873,9 @@ export class GitHubConnector implements IQODConnector {
     const data = await response.json() as { artifacts: GitHubArtifact[] };
     return data.artifacts;
   }
+
+  /** `branch` value that turns the branch filter off. */
+  private static readonly ANY_BRANCH = '*';
 
   /** Size threshold for in-memory vs temp file processing (10 MB). */
   private static readonly ARTIFACT_MEM_LIMIT = 10 * 1024 * 1024;

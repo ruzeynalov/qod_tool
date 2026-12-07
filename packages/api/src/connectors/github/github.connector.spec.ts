@@ -406,6 +406,47 @@ describe('GitHubConnector', () => {
       expect(results[0].results).toHaveLength(0);
     });
 
+    it('reads runs from any branch when branch is "*" (workflow that runs on pull requests only)', async () => {
+      const prRun = mockWorkflowRun({ id: 601, run_number: 61, head_branch: 'MXWAR-382-loan-tabs' });
+      const otherPrRun = mockWorkflowRun({ id: 602, run_number: 62, head_branch: 'fix/login' });
+
+      // No `branch` in the query: nock only matches when the query is exactly this.
+      nock(GITHUB_API)
+        .get('/repos/my-org/my-repo/actions/workflows/e2e.yml/runs')
+        .query({ status: 'completed', per_page: '2', page: '1' })
+        .reply(200, { workflow_runs: [prRun, otherPrRun], total_count: 2 });
+
+      for (const id of [601, 602]) {
+        nock(GITHUB_API).get(`/repos/my-org/my-repo/actions/runs/${id}/jobs`).query(true).reply(200, { jobs: [] });
+        nock(GITHUB_API).get(`/repos/my-org/my-repo/actions/runs/${id}/artifacts`).query(true).reply(200, { artifacts: [] });
+      }
+
+      const config = makeAllureConfig();
+      (config.credentials as Record<string, unknown>).branch = '*';
+      const results = await connector.fetchTestRuns!(config);
+
+      expect(results.map((r) => r.externalId)).toEqual(['gh-601', 'gh-602']);
+      expect(results.map((r) => r.branch)).toEqual(['MXWAR-382-loan-tabs', 'fix/login']);
+    });
+
+    it('reads runs from any branch when branch is "*" and no workflowFile is configured', async () => {
+      const run = mockWorkflowRun({ id: 603, run_number: 63, head_branch: 'feature/x' });
+
+      nock(GITHUB_API)
+        .get('/repos/my-org/my-repo/actions/runs')
+        .query({ per_page: '10', page: '1', status: 'completed' })
+        .reply(200, { workflow_runs: [run] });
+      nock(GITHUB_API).get('/repos/my-org/my-repo/actions/runs/603/jobs').query(true).reply(200, { jobs: [] });
+      nock(GITHUB_API).get('/repos/my-org/my-repo/actions/runs/603/artifacts').query(true).reply(200, { artifacts: [] });
+
+      const results = await connector.fetchTestRuns!(
+        makeConfig({ credentials: { token: 'ghp_testtoken123', owner: 'my-org', repo: 'my-repo', branch: '*' } }),
+      );
+
+      expect(results).toHaveLength(1);
+      expect(results[0].branch).toBe('feature/x');
+    });
+
     it('emits a NormalizedTestRun for failed builds with no artifacts', async () => {
       // Lint/setup failures never upload Allure — they must still appear in
       // test_runs so Run Health and Daily Run Results count them. When per-

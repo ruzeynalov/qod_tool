@@ -47,7 +47,7 @@ Uses the same authentication as Jira Defects (Atlassian API token). Additional f
 | URL | Repository path (owner/repo) | `github.com/acme-corp/backend-api/` |
 | Token | Personal access token | `github_pat_11ABC123_placeholder_token_value` |
 | Workflow File | CI workflow filename | `ci.yml` |
-| Branch | Branch to track | `main` |
+| Branch | Branch to track. Defaults to `main`. Use `*` for runs from any branch, for example when the workflow runs on pull requests only | `main` |
 | Max Runs | Number of recent runs to fetch | `20` |
 
 ### Test results in artifacts
