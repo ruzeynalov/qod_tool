@@ -98,7 +98,10 @@ jobs:
 
   test-e2e:
     name: E2E Tests (Playwright)
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest is Ubuntu 26.04, which the installed Playwright
+    # (1.58) has no browser dependencies for. Go back to ubuntu-latest with
+    # a Playwright version that supports it.
+    runs-on: ubuntu-24.04
     needs: lint
     steps:
       - uses: actions/checkout@v4
