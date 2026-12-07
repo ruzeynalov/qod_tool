@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { Parser } from 'expr-eval';
+import { Parser } from 'expr-eval-fork';
 import {
   KPI_FORMULA_DEFINITIONS,
   type FormulaPreviewResult,

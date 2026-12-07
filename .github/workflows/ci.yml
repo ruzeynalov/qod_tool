@@ -165,13 +165,21 @@ jobs:
       #   vitest is a devDependency — it is never shipped into the deployed
       #   API/web containers. Remove these entries when bumping to a patched
       #   vitest release.
+      #
+      # - tinypool ("Prototype Pollution gadget in worker options"): the
+      #   worker pool inside vitest 2.x, so a devDependency that only runs
+      #   our own test files and is never shipped. The gadget needs a
+      #   polluted Object.prototype in the test process first. The fix is
+      #   tinypool 2.1.2, which only vitest 5 pulls in; that upgrade breaks
+      #   constructor mocks in the API specs and the web test setup, so it
+      #   is a change of its own. Remove this entry with the vitest ones.
       - name: npm audit (allowlist + block on remaining criticals)
         run: |
           set -o pipefail
           report=$(npm audit --json || true)
           echo "$report" | node -e '
             const r = JSON.parse(require("fs").readFileSync(0, "utf8"));
-            const ALLOW = new Set(["@fastify/middie", "vitest", "@vitest/coverage-v8"]);
+            const ALLOW = new Set(["@fastify/middie", "vitest", "@vitest/coverage-v8", "tinypool"]);
             const offenders = Object.entries(r.vulnerabilities || {})
               .filter(([name, v]) => v.severity === "critical" && !ALLOW.has(name));
             if (offenders.length) {
@@ -183,7 +191,7 @@ jobs:
               process.exit(1);
             }
             console.log("No critical advisories outside allowlist.");
-            console.log("Allowlisted: @fastify/middie (NestJS 10→11 migration), vitest + @vitest/coverage-v8 (UI-only advisory; QOD uses CLI vitest only, devDependency).");
+            console.log("Allowlisted: @fastify/middie (NestJS 10→11 migration), vitest + @vitest/coverage-v8 (UI-only advisory; QOD uses CLI vitest only, devDependency), tinypool (vitest 2.x worker pool, devDependency; fixed with vitest 5).");
           '
           # Report high+ for visibility, but do not fail the build.
           npm audit --audit-level=high || true
