@@ -4,7 +4,6 @@ import * as path from 'path';
 import { pipeline } from 'stream/promises';
 import { Readable } from 'stream';
 import { Logger } from '@nestjs/common';
-import AdmZip from 'adm-zip';
 import { XMLParser } from 'fast-xml-parser';
 import type {
   IQODConnector,
@@ -17,6 +16,7 @@ import type {
   PipelineJob,
   PipelineStep,
 } from '@qod/shared';
+import { LeanZip, type ZipArchive } from './lean-zip';
 
 const GITHUB_API_BASE = 'https://api.github.com';
 
@@ -928,21 +928,23 @@ export class GitHubConnector implements IQODConnector {
       const contentLength = parseInt(response.headers.get('content-length') ?? '0', 10);
       const useTempFile = contentLength > GitHubConnector.ARTIFACT_MEM_LIMIT;
 
-      let zip: AdmZip;
       let bytes: number;
 
       if (useTempFile && response.body) {
-        // Stream large artifacts to a temp file to avoid OOM
+        // Stream large artifacts to a temp file and read entries from disk
+        // on demand, so neither the archive nor its listing sits in memory.
         const tmpFile = path.join(os.tmpdir(), `qod-artifact-${artifactId}.zip`);
+        let fileZip: LeanZip | undefined;
         try {
           const nodeStream = Readable.fromWeb(response.body as any);
           await pipeline(nodeStream, fs.createWriteStream(tmpFile));
           bytes = fs.statSync(tmpFile).size;
-          zip = new AdmZip(tmpFile);
-          const entries = zip.getEntries();
-          const results = this.extractAllureResults(zip);
+          fileZip = LeanZip.fromFile(tmpFile);
+          const entries = fileZip.getEntries();
+          const results = this.extractAllureResults(fileZip);
           return { results, bytes, zipEntries: entries.length };
         } finally {
+          fileZip?.close();
           try { fs.unlinkSync(tmpFile); } catch (e) { this.logger.debug(`Failed to clean up temp file ${tmpFile}: ${e}`); }
         }
       }
@@ -950,7 +952,7 @@ export class GitHubConnector implements IQODConnector {
       // Default: process in memory
       const arrayBuffer = await response.arrayBuffer();
       bytes = arrayBuffer.byteLength;
-      zip = new AdmZip(Buffer.from(arrayBuffer));
+      const zip = LeanZip.fromBuffer(Buffer.from(arrayBuffer));
       const entries = zip.getEntries();
       const results = this.extractAllureResults(zip);
       return { results, bytes, zipEntries: entries.length };
@@ -976,7 +978,7 @@ export class GitHubConnector implements IQODConnector {
    * warning + logs let users / admins see what the artifact actually
    * contains and configure / fix their workflow accordingly.
    */
-  private extractAllureResults(zip: AdmZip): AllureResult[] {
+  private extractAllureResults(zip: ZipArchive): AllureResult[] {
     const entries = zip.getEntries();
 
     // Tier 1: raw Allure JSON.
@@ -1031,7 +1033,7 @@ export class GitHubConnector implements IQODConnector {
    * from `<testsuite>` / `<testsuites>` wrappers. Per-test status is derived
    * from `<failure>` / `<error>` / `<skipped>` children.
    */
-  private extractJUnitXml(zip: AdmZip): AllureResult[] {
+  private extractJUnitXml(zip: ZipArchive): AllureResult[] {
     const results: AllureResult[] = [];
     let candidates = 0;
     for (const entry of zip.getEntries()) {
@@ -1151,7 +1153,7 @@ export class GitHubConnector implements IQODConnector {
    * from the raw result — `name`, `status`, `time: { duration }`,
    * `links: [{type, name, url}]`, `extra: { tags: [...] }` etc.
    */
-  private extractBuiltAllureReport(zip: AdmZip): AllureResult[] {
+  private extractBuiltAllureReport(zip: ZipArchive): AllureResult[] {
     interface BuiltAllureTestCase {
       uid?: string;
       historyId?: string;
